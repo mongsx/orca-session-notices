@@ -1,0 +1,107 @@
+{
+  "manifestVersion": 2,
+  "id": "session-notices",
+  "name": "작업 알림",
+  "version": "0.3.0",
+  "description": "봇의 다른 채팅이 일을 끝내면(설정하면 시작할 때도) 그 봇의 홈 채팅에 한 줄 알림을 남겨요. 알림 하나에 짧은 모델 실행 한 번이 들어요. (Posts a one-line notice in each bot's Home chat when its other chats finish, and optionally start, their work. Each notice costs one short model run.)",
+  "engines": {
+    "orca": ">=1.4.285"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ],
+  "contributes": {
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "enabled",
+        "title": "작업 알림 켜기 (Enable notices)",
+        "description": "끄면 바로 멈추고, 기다리던 알림도 보내지 않아요. (Off stops at once and drops notices that were waiting.)",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "botNameFilter",
+        "title": "알림을 받을 봇 (Bots that get notices)",
+        "description": "이름에 이 말이 들어간 봇만 홈 채팅에 알림을 받아요. 여러 개는 쉼표로 나눠 적어요. 다른 봇은 알림도 비용도 없어요. 비워 두면 모든 봇이 알림을 받아요. (Only bots whose name contains one of these comma-separated words get notices; other bots cost nothing. Empty: every bot.)",
+        "type": "string",
+        "default": "",
+        "maxLength": 200,
+        "placeholder": "lead, coordinator"
+      },
+      {
+        "key": "announceStarts",
+        "title": "시작도 알리기 (Also announce starts)",
+        "description": "켜면 일을 시작할 때도 알려요. 알림 실행이 두 배쯤 늘어요. (Also post a notice when a chat starts working; roughly doubles the runs.)",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "batchSeconds",
+        "title": "모아 보내는 시간(초) (Batch window, seconds)",
+        "description": "이 시간 안에 생긴 일은 알림 하나로 묶어요. (Changes within this window go out as one notice.)",
+        "type": "integer",
+        "default": 90,
+        "minimum": 30,
+        "maximum": 900
+      },
+      {
+        "key": "maxRunsPerBotPerHour",
+        "title": "봇마다 한 시간에 보낼 알림 수 상한 (Max notices per bot per hour)",
+        "description": "넘으면 다음 시간까지 모았다가 한 번에 보내요. (Over the cap, notices wait and go out together later.)",
+        "type": "integer",
+        "default": 4,
+        "minimum": 1,
+        "maximum": 20
+      },
+      {
+        "key": "runAgent",
+        "title": "알림 실행 에이전트 (Agent for notice runs)",
+        "description": "알림을 홈 채팅에 넣는 짧은 실행에 쓸 에이전트예요(예: claude, codex). 비워 두면 봇 자신의 에이전트와 모델을 쓰고 아래 모델·추론 강도 설정은 무시해요. (Agent id for the short run that posts each notice, e.g. claude or codex. Empty: the bot's own agent and model; the model and effort settings are then ignored.)",
+        "type": "string",
+        "default": "claude",
+        "maxLength": 32
+      },
+      {
+        "key": "runModel",
+        "title": "알림 실행 모델 (Model for notice runs)",
+        "description": "그 실행에 쓸 모델 id예요. 에이전트에 맞는 모델을 적어요. 비워 두면 에이전트의 기본 모델을 써요. (Model id for that run; must suit the agent. Empty: the agent's default model.)",
+        "type": "string",
+        "default": "claude-sonnet-5-5",
+        "maxLength": 100
+      },
+      {
+        "key": "runEffort",
+        "title": "알림 실행 추론 강도 (Effort for notice runs)",
+        "description": "그 실행의 추론 강도예요(예: low, medium). 비워 두면 기본값을 써요. (Reasoning effort for that run, e.g. low or medium. Empty: the default.)",
+        "type": "string",
+        "default": "medium",
+        "maxLength": 16
+      },
+      {
+        "key": "linkPort",
+        "title": "대화 열기 링크 포트 (Port for open-chat links)",
+        "description": "알림 속 링크가 쓰는 이 PC 안(127.0.0.1)의 포트예요. 0이면 링크를 넣지 않고 포트도 열지 않아요. (Local 127.0.0.1 port behind the notice links that open a chat; 0 turns links off and opens no port.)",
+        "type": "integer",
+        "default": 47831,
+        "minimum": 0,
+        "maximum": 65535
+      }
+    ]
+  }
+}

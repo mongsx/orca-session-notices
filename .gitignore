@@ -1,0 +1,13 @@
+# Orca's generated typings (`orca plugin types .`)
+.orca/
+node_modules/
+
+# Local and editor files
+*.log
+*.tmp
+.env
+.env.*
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

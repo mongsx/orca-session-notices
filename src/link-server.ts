@@ -4,6 +4,7 @@
 // `GET /o/<token>/<chat id>` with the random token this install keeps in its own storage, and only
 // when the request is addressed to 127.0.0.1 or localhost (so a web page cannot reach it through a
 // rebound DNS name). It never reads a request body and never makes a request of its own.
+import { timingSafeEqual } from 'node:crypto'
 import http from 'node:http'
 
 const CHAT = /^[0-9a-fA-F-]{36}$/
@@ -15,6 +16,13 @@ export function linkPath(token: string, chatId: string): string {
   return `/o/${token}/${chatId}`
 }
 
+/** Compares two tokens in constant time (for equal lengths; a different length is simply false). */
+export function sameToken(a: string, b: string): boolean {
+  const x = new TextEncoder().encode(a)
+  const y = new TextEncoder().encode(b)
+  return x.length === y.length && timingSafeEqual(x, y)
+}
+
 /** Answers `GET /o/<token>/<chat id>`; anything else is 404. The token keeps other pages out. */
 export function handleLinkRequest(
   token: string,
@@ -22,7 +30,7 @@ export function handleLinkRequest(
 ): (method: string | undefined, url: string | undefined) => Promise<{ status: number; body: string }> {
   return async (method, url) => {
     const match = /^\/o\/([^/]+)\/([^/?#]+)$/.exec(url ?? '')
-    if (method !== 'GET' || !match || !TOKEN.test(match[1]) || match[1] !== token || !CHAT.test(match[2])) {
+    if (method !== 'GET' || !match || !TOKEN.test(match[1]) || !sameToken(match[1], token) || !CHAT.test(match[2])) {
       return { status: 404, body: page('찾을 수 없어요.') }
     }
     try {
@@ -45,12 +53,23 @@ export function isLoopbackHost(host: string | undefined, port: number): boolean 
   return h === `127.0.0.1:${port}` || h === `localhost:${port}`
 }
 
+export type LinkServer = {
+  /** True only once the port is really ours; links are put in notices only then. */
+  isListening(): boolean
+  close(): void
+}
+
+/**
+ * Starts the link server, or answers null for port 0. If the port cannot be taken (another program
+ * has it), the server stays off and `isListening()` stays false, so no notice links to that port.
+ */
 export function startLinkServer(
   port: number,
   handle: ReturnType<typeof handleLinkRequest>,
   log: (m: string) => void
-): { close(): void } | null {
+): LinkServer | null {
   if (!Number.isInteger(port) || port <= 0) return null
+  let listening = false
   const server = http.createServer((req, res) => {
     const answer = isLoopbackHost(req.headers.host, port)
       ? handle(req.method, req.url)
@@ -60,7 +79,28 @@ export function startLinkServer(
       res.end(body)
     })
   })
-  server.on('error', (error) => log(`link server off: ${error.message}`))
+  server.on('listening', () => {
+    listening = true
+  })
+  server.on('error', (error) => {
+    listening = false
+    log(`link server off, notices go out without links: ${error.message}`)
+    try {
+      server.close()
+    } catch {
+      // Never started listening: nothing to close.
+    }
+  })
   server.listen(port, '127.0.0.1')
-  return { close: () => server.close() }
+  return {
+    isListening: () => listening,
+    close: () => {
+      listening = false
+      try {
+        server.close()
+      } catch {
+        // Already closed.
+      }
+    }
+  }
 }

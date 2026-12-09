@@ -17,6 +17,7 @@ import {
   orcaUrlOpener,
   resolveOrcaCli,
   runningChats,
+  type AbortFlag,
   type RunConfig,
   type RuntimeCall
 } from './orca'
@@ -46,6 +47,8 @@ export function readSettings(raw: Record<string, unknown>): WorkerSettings {
     batchSeconds: int(raw.batchSeconds, DEFAULT_SETTINGS.batchSeconds, 30, 900),
     maxRunsPerBotPerHour: int(raw.maxRunsPerBotPerHour, DEFAULT_SETTINGS.maxRunsPerBotPerHour, 1, 20),
     botNameFragments: parseNameFragments(raw.botNameFilter),
+    skipAutomationRuns:
+      typeof raw.skipAutomationRuns === 'boolean' ? raw.skipAutomationRuns : DEFAULT_SETTINGS.skipAutomationRuns,
     linkPort: int(raw.linkPort, DEFAULT_LINK_PORT, 0, 65535),
     run: {
       agent: idSetting(raw.runAgent, AGENT, DEFAULT_RUN.agent),
@@ -53,6 +56,11 @@ export function readSettings(raw: Record<string, unknown>): WorkerSettings {
       effort: idSetting(raw.runEffort, EFFORT, DEFAULT_RUN.effort)
     }
   }
+}
+
+/** The link server runs only while notices are on and a port is set. */
+export function wantsLinkServer(settings: Pick<WorkerSettings, 'enabled' | 'linkPort'>): boolean {
+  return settings.enabled && settings.linkPort > 0
 }
 
 let stopAll: (() => void) | null = null
@@ -82,7 +90,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (!info || !call) throw new Error('cannot open')
     await openChat({ call, open: orcaUrlOpener(cli) }, { chatId, botId: info.botId })
   }
-  let server = startLinkServer(settings.linkPort, handleLinkRequest(linkToken, openById), (m) => orca.log(m))
+  const startServer = () =>
+    wantsLinkServer(settings)
+      ? startLinkServer(settings.linkPort, handleLinkRequest(linkToken, openById), (m) => orca.log(m))
+      : null
+  let server = startServer()
+  const signal: AbortFlag = { aborted: false }
 
   const notifier = new Notifier({
     now: Date.now,
@@ -92,9 +105,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     },
     lookup: (chatId) => directory.lookup(chatId),
     isOurs: (chatId) => ours.has(chatId),
-    deliver: automationDelivery(run, ours, (m) => orca.log(m), () => settings.run),
+    deliver: automationDelivery(run, ours, (m) => orca.log(m), { config: () => settings.run, signal }),
     settings: () => settings,
-    linkFor: (chatId) => (server ? `http://127.0.0.1:${settings.linkPort}${linkPath(linkToken, chatId)}` : null),
+    linkFor: (chatId) =>
+      server?.isListening() ? `http://127.0.0.1:${settings.linkPort}${linkPath(linkToken, chatId)}` : null,
+    nonce: () => randomBytes(8).toString('hex'),
     log: (m) => orca.log(m)
   })
 
@@ -126,23 +141,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       settings = readSettings(raw)
       if (!settings.enabled) notifier.stop()
       if (settings.botNameFragments.join('|') !== before.botNameFragments.join('|')) void tidy()
-      if (settings.linkPort !== before.linkPort) {
+      if (settings.linkPort !== before.linkPort || wantsLinkServer(settings) !== wantsLinkServer(before)) {
         server?.close()
-        server = startLinkServer(settings.linkPort, handleLinkRequest(linkToken, openById), (m) => orca.log(m))
+        server = startServer()
       }
     })
   })
 
   stopAll = () => {
+    signal.aborted = true
     events.dispose()
     settingsWatch.dispose()
-    notifier.stop()
+    notifier.shutdown()
     server?.close()
     server = null
   }
   orca.log(
     `작업 알림 started (${settings.enabled ? 'on' : 'off'}; bots: ${settings.botNameFragments.length ? 'filtered' : 'all'}; ` +
-      `starts: ${settings.announceStarts ? 'on' : 'off'}; links: ${server ? 'on' : 'off'})`
+      `starts: ${settings.announceStarts ? 'on' : 'off'}; automation runs: ${settings.skipAutomationRuns ? 'skipped' : 'announced'}; ` +
+      `links: ${server ? 'on' : 'off'})`
   )
 }
 

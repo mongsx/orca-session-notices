@@ -44,6 +44,8 @@ export function cliRunner(cli: string): RunCli {
   const env = { ...process.env }
   // Without this, commands would act as whichever chat launched Orca's plugin host.
   delete env.ORCA_AGENT_SESSION_ID
+  // Node options meant for the plugin host must not load code into the CLI.
+  delete env.NODE_OPTIONS
   return (args) =>
     new Promise((resolve, reject) => {
       execFile(
@@ -87,10 +89,10 @@ export class ChatDirectory {
     private readonly now: () => number = Date.now
   ) {}
 
-  async lookup(chatId: string): Promise<ChatInfo | null> {
+  async lookup(chatId: string, fresh = false): Promise<ChatInfo | null> {
     const known = this.chats.get(chatId)
     const age = this.now() - this.readAt
-    if (known && age < FRESH_MS) return known
+    if (known && age < (fresh ? MIN_REFRESH_GAP_MS : FRESH_MS)) return known
     if (age >= MIN_REFRESH_GAP_MS) await this.refresh()
     return this.chats.get(chatId) ?? null
   }
@@ -114,6 +116,7 @@ export class ChatDirectory {
 
   private async read(): Promise<void> {
     const next = new Map<string, ChatInfo>()
+    const runNames = await this.automationNames()
     for (const bot of await this.bots()) {
       try {
         const answer = (await this.run(['bot', 'chats', `--bot=${bot.name}`])) as { chats?: CliChat[] } | null
@@ -127,7 +130,8 @@ export class ChatDirectory {
             botName: bot.name,
             title: typeof chat.title === 'string' ? chat.title : '',
             home: chat.home === true,
-            ours: ours || this.ours.has(chat.id)
+            ours: ours || this.ours.has(chat.id),
+            automationRun: isAutomationRunTitle(chat.title, runNames.get(bot.id))
           })
         }
       } catch {
@@ -138,6 +142,35 @@ export class ChatDirectory {
     this.chats = next
     this.readAt = this.now()
   }
+
+  /** The names of each bot's automations other than ours, by bot id (empty when unreadable). */
+  private async automationNames(): Promise<Map<string, Set<string>>> {
+    const names = new Map<string, Set<string>>()
+    try {
+      const listed = (await this.run(['automations', 'list'])) as { automations?: CliAutomation[] } | null
+      for (const a of listed?.automations ?? []) {
+        const botId = a.bot?.botId
+        if (typeof botId !== 'string' || typeof a.name !== 'string' || !a.name.trim()) continue
+        if (typeof a.prompt === 'string' && a.prompt.startsWith(RUN_MARKER)) continue
+        let set = names.get(botId)
+        if (!set) names.set(botId, (set = new Set()))
+        set.add(a.name.trim())
+      }
+    } catch {
+      // Without the list no chat is taken for an automation run: it is announced like any other.
+    }
+    return names
+  }
+}
+
+/**
+ * Orca titles the chat an automation run leaves "<automation name> run <n>". A chat counts as such a
+ * run when its title has that form for an automation of the same bot.
+ */
+export function isAutomationRunTitle(title: unknown, automationNames: ReadonlySet<string> | undefined): boolean {
+  if (typeof title !== 'string' || !automationNames?.size) return false
+  const match = /^(.*\S) run \d+$/.exec(title.trim())
+  return !!match && automationNames.has(match[1])
 }
 
 /** Chats that are running now, so a turn already running at start-up still gets its finish. */
@@ -186,11 +219,18 @@ export function runFlagsForEdit(config: RunConfig): string[] {
   return config.agent ? runFlagsForCreate(config) : ['--agent=bot']
 }
 
-type CliAutomation = { id?: unknown; prompt?: unknown; bot?: { botId?: unknown } | null }
+type CliAutomation = { id?: unknown; name?: unknown; prompt?: unknown; bot?: { botId?: unknown } | null }
 type CliRun = { id?: unknown; status?: unknown; chatSessionId?: unknown; outputSnapshot?: { content?: unknown } | null }
 
 const RUN_POLL_MS = 1_500
 const RUN_WAIT_MS = 120_000
+/** After RUN_WAIT_MS, a run that is still going is checked this often, so the bot never runs two at once. */
+const RUN_SLOW_POLL_MS = 15_000
+/** A run still going after this long is given up on (logged), and the bot may send again. */
+const RUN_GIVE_UP_MS = 30 * 60_000
+
+/** Set `aborted` to stop a delivery's waiting at once (the worker is going away). */
+export type AbortFlag = { aborted: boolean }
 
 export type Sleep = (ms: number) => Promise<void>
 const realSleep: Sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -258,18 +298,22 @@ export function automationDelivery(
   run: RunCli,
   ours: Set<string>,
   log: (m: string) => void,
-  config: () => RunConfig = () => DEFAULT_RUN,
-  sleep: Sleep = realSleep
+  options: { config?: () => RunConfig; sleep?: Sleep; signal?: AbortFlag } = {}
 ) {
+  const config = options.config ?? (() => DEFAULT_RUN)
+  const sleep = options.sleep ?? realSleep
+  const signal = options.signal ?? { aborted: false }
   return async (bot: { botId: string; botName: string }, text: DeliveryText): Promise<void> => {
     const runConfig = config()
     const id = await ensureAutomation(run, bot, runConfig)
     await run(['automations', 'edit', id, `--name=${text.summary}`, `--prompt=${text.prompt}`, ...runFlagsForEdit(runConfig)])
+    if (signal.aborted) return
     const started = (await run(['automations', 'run', id])) as { runId?: unknown } | null
     const runId = typeof started?.runId === 'string' ? started.runId : null
     if (!runId) throw new Error('the run did not start')
     let waited = 0
-    while (waited < RUN_WAIT_MS) {
+    let warned = false
+    while (!signal.aborted && waited < RUN_GIVE_UP_MS) {
       const runs = (await run(['automations', 'runs', `--id=${id}`])) as { runs?: CliRun[] } | null
       const row = (runs?.runs ?? []).find((r) => r.id === runId)
       if (typeof row?.chatSessionId === 'string') ours.add(row.chatSessionId)
@@ -279,10 +323,15 @@ export function automationDelivery(
         else if (said !== text.body) log(`${bot.botName}: the run did not repeat the notice exactly`)
         return
       }
-      await sleep(RUN_POLL_MS)
-      waited += RUN_POLL_MS
+      if (waited >= RUN_WAIT_MS && !warned) {
+        warned = true
+        log(`${bot.botName}: run still going after ${RUN_WAIT_MS / 1000}s; the next notice waits for it`)
+      }
+      const step = waited < RUN_WAIT_MS ? RUN_POLL_MS : RUN_SLOW_POLL_MS
+      await sleep(step)
+      waited += step
     }
-    log(`${bot.botName}: run still going after ${RUN_WAIT_MS / 1000}s`)
+    if (!signal.aborted) log(`${bot.botName}: gave up waiting for the run after ${RUN_GIVE_UP_MS / 60_000} min`)
   }
 }
 

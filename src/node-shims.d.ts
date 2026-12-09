@@ -28,6 +28,7 @@ declare module 'node:path' {
 
 declare module 'node:crypto' {
   export function randomBytes(size: number): { toString(encoding: 'hex'): string }
+  export function timingSafeEqual(a: Uint8Array, b: Uint8Array): boolean
 }
 
 declare module 'node:http' {
@@ -38,6 +39,7 @@ declare module 'node:http' {
   }
   type Server = {
     on(event: 'error', listener: (error: Error) => void): Server
+    on(event: 'listening', listener: () => void): Server
     listen(port: number, host: string): Server
     close(): void
   }
